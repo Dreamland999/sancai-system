@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import PhoneFrame from "../components/PhoneFrame.jsx";
 import TagPill from "../components/TagPill.jsx";
 import { mockUserInput } from "../data/mockUserInput.js";
+import { saveUserInput } from "../services/recommendationService.js";
 
 export default function Home() {
   const navigate = useNavigate();
@@ -41,6 +42,20 @@ export default function Home() {
     });
   };
 
+  const handleGenerate = () => {
+    const payload = {
+      scene: selected.scene,
+      body: [],
+      mood: selected.feeling,
+      needs: [],
+      limits: selected.avoid.filter((item) => item !== "暂无"),
+      flavor_preference: [],
+      temperature_preference: []
+    };
+    saveUserInput(payload);
+    navigate("/analysis");
+  };
+
   return (
     <PhoneFrame
       title="今天的状态，适合哪一杯？"
@@ -62,7 +77,7 @@ export default function Home() {
             </div>
           </div>
         ))}
-        <button type="button" className="btn" onClick={() => navigate("/analysis")}>
+        <button type="button" className="btn" onClick={handleGenerate}>
           生成今日饮品
         </button>
       </div>

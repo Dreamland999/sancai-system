@@ -8,6 +8,7 @@ import TechPanel from "../components/TechPanel.jsx";
 import FeedbackSheet from "../components/FeedbackSheet.jsx";
 import { mockRecommendation } from "../data/mockRecommendation.js";
 import { submitFeedback } from "../services/feedbackService.js";
+import { getCachedRecommendation } from "../services/recommendationService.js";
 import { formatScore } from "../utils/scoreFormat.js";
 
 export default function Recommendation() {
@@ -15,7 +16,12 @@ export default function Recommendation() {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState("");
 
-  const top1 = mockRecommendation.top3[0];
+  const recommendation = useMemo(
+    () => getCachedRecommendation() || mockRecommendation,
+    []
+  );
+
+  const top1 = recommendation.top3[0];
   const scores = useMemo(
     () => [
       { label: "状态匹配", value: top1.state_score },
@@ -27,9 +33,12 @@ export default function Recommendation() {
     [top1]
   );
 
-  const handleSubmit = (payload) => {
-    const result = submitFeedback(payload);
-    setFeedbackMsg(result.message);
+  const handleSubmit = async (payload) => {
+    const result = await submitFeedback({
+      ...payload,
+      recommendationId: top1.recommendation_id
+    });
+    setFeedbackMsg(result.message || result?.message);
     setSheetOpen(false);
   };
 
@@ -54,9 +63,11 @@ export default function Recommendation() {
             为什么推荐它？
           </div>
           <ul style={{ margin: 0, paddingLeft: 16, color: "var(--muted)", lineHeight: 1.6 }}>
-            <li>当前状态：{mockRecommendation.status.body.join("、")}、{mockRecommendation.status.mood.join("、")}</li>
+            <li>
+              当前状态：{recommendation.status.body.join("、")}、{recommendation.status.mood.join("、")}
+            </li>
             <li>饮品匹配：{top1.tags.join("、")}</li>
-            <li>已避开：{mockRecommendation.avoided_items.join("、")}</li>
+            <li>已避开：{recommendation.avoided_items.join("、")}</li>
           </ul>
         </div>
 
@@ -71,14 +82,14 @@ export default function Recommendation() {
 
         <div>
           <div className="section-title">Top3 推荐</div>
-          {mockRecommendation.top3.map((drink) => (
+          {recommendation.top3.map((drink) => (
             <DrinkCard key={drink.recommendation_id} drink={drink} />
           ))}
         </div>
 
         <TechPanel
           data={{
-            user_tags: [...mockRecommendation.status.body, ...mockRecommendation.status.mood, ...mockRecommendation.status.scene],
+            user_tags: [...recommendation.status.body, ...recommendation.status.mood, ...recommendation.status.scene],
             twin_tower_similarity: top1.twin_tower_similarity,
             rule_score: top1.rule_score,
             baseline_rank_score: top1.baseline_rank_score,

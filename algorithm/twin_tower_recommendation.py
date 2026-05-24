@@ -1398,6 +1398,162 @@ def prepare_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataF
     return label_df, ingredient_df, recipe_df, user_df, missing_fields
 
 
+def build_user_row_from_payload(payload: dict[str, list[str]], session_id: str = "API_SESSION", user_id: str = "API_USER") -> pd.Series:
+    def to_joined(values: Iterable[str]) -> str:
+        return normalize_join(dedupe_preserve_order(values))
+
+    return pd.Series(
+        {
+            "session_id": session_id,
+            "user_id": user_id,
+            "时间段": "",
+            "地点/场景": to_joined(payload.get("scene", [])),
+            "身体状态标签": to_joined(payload.get("body", [])),
+            "心情状态标签": to_joined(payload.get("mood", [])),
+            "体验需求标签": to_joined(payload.get("needs", [])),
+            "口味偏好": to_joined(payload.get("flavor_preference", [])),
+            "冷热偏好": to_joined(payload.get("temperature_preference", [])),
+            "饮食限制": to_joined(payload.get("limits", [])),
+            "地区标签": "",
+            "兴趣标签": "",
+            "系统解析标签": "",
+        }
+    )
+
+
+def recommend_for_user_input(
+    payload: dict[str, list[str]],
+    recipe_df: pd.DataFrame,
+    ingredient_lookup: dict[str, dict[str, Any]],
+    model: Any,
+    token_to_idx: dict[str, int],
+    ranker_model: Any,
+    recipe_metadata: dict[str, dict[str, Any]] | None = None,
+    recipe_vectors: list[np.ndarray] | None = None,
+    recipe_rows: list[pd.Series] | None = None,
+    recipe_embeddings: np.ndarray | None = None,
+    top_k: int = 3,
+) -> list[dict[str, Any]]:
+    if recipe_metadata is None:
+        recipe_metadata, _missing = build_recipe_side_metadata(recipe_df, ingredient_lookup)
+    ingredient_info = {"recipe_meta": recipe_metadata, "ingredient_lookup": ingredient_lookup}
+
+    if recipe_rows is None:
+        recipe_rows = [row for _, row in recipe_df.iterrows()]
+
+    if recipe_vectors is None:
+        recipe_vectors = [encode_multihot(recipe_metadata.get(clean_text(row.get("recipe_id", "")), {}).get("tags", []), token_to_idx) for row in recipe_rows]
+
+    if recipe_embeddings is None:
+        if TORCH_AVAILABLE and model is not None:
+            model.eval()
+            with torch.no_grad():
+                recipe_tensor = torch.tensor(np.stack(recipe_vectors), dtype=torch.float32)
+                recipe_embeddings = F.normalize(model.recipe_tower(recipe_tensor), p=2, dim=-1).cpu().numpy()
+        else:
+            recipe_embeddings = np.stack(recipe_vectors).astype(np.float32)
+
+    user_row = build_user_row_from_payload(payload)
+    user_tags, _ = build_user_tags(user_row)
+    user_vector = encode_multihot(user_tags, token_to_idx)
+
+    if TORCH_AVAILABLE and model is not None:
+        with torch.no_grad():
+            user_tensor = torch.tensor(user_vector[None, :], dtype=torch.float32)
+            user_embedding = F.normalize(model.user_tower(user_tensor), p=2, dim=-1).cpu().numpy()
+        similarities = (user_embedding @ recipe_embeddings.T).squeeze(0)
+    elif model is not None and hasattr(model, "similarity"):
+        similarities = model.similarity(user_vector.astype(np.float32), recipe_embeddings)
+    else:
+        similarities = recipe_embeddings @ user_vector.astype(np.float32)
+
+    candidates: list[dict[str, Any]] = []
+    for index, recipe_row in enumerate(recipe_rows):
+        recipe_id = clean_text(recipe_row.get("recipe_id", ""))
+        if not recipe_id:
+            continue
+        recipe_meta = recipe_metadata.get(recipe_id, {"tags": [], "field_tags": {}, "matched_ingredients": [], "missing_ingredients": []})
+        score_info = compute_rule_scores(user_row, recipe_row, {"recipe_meta": recipe_meta, "ingredient_lookup": ingredient_lookup})
+        passed, filter_reason = hard_constraint_filter(user_row, recipe_row, ingredient_info)
+        if not passed:
+            continue
+
+        makeability_score = to_numeric_score(recipe_row.get("可否机器制作", ""), default=0.7)
+        novelty_base = stable_random_float(clean_text(user_row.get("session_id", "API_SESSION")), recipe_id)
+        novelty_score = 0.5 + 0.5 * novelty_base
+        if score_info["state_score"] > 0.45:
+            novelty_score -= 0.05
+        if score_info["flavor_score"] > 0.35:
+            novelty_score -= 0.05
+        novelty_score = max(0.5, min(1.0, float(novelty_score)))
+
+        similarity_value = float(similarities[index])
+        baseline_rank_score = similarity_value * 0.50 + score_info["final_rule_score"] * 0.35 + makeability_score * 0.10 + novelty_score * 0.05
+        ranker_features = build_ranker_features(
+            similarity_value,
+            score_info["state_score"],
+            score_info["flavor_score"],
+            score_info["scene_score"],
+            score_info["health_score"],
+            score_info["visual_score"],
+            float(makeability_score),
+            float(novelty_score),
+        )
+        mlp_rank_score = predict_mlp_rank_score(ranker_model, ranker_features)
+        if not TORCH_AVAILABLE or ranker_model is None:
+            mlp_rank_score = float(baseline_rank_score)
+        final_rank_score = float(mlp_rank_score)
+
+        reason, basis = build_recommendation_reason(user_row, recipe_row, score_info)
+        composition_tokens = parse_composition_tokens(recipe_row.get("成分组合", ""))
+        visual_tags = recipe_meta.get("field_tags", {}).get("视觉标签", [])
+        visual_mapping = [{"tag": tag, "visual": tag} for tag in visual_tags[:4]]
+
+        candidates.append(
+            {
+                "recipe_id": recipe_id,
+                "drink_name": clean_text(recipe_row.get("饮品名称", "")),
+                "twin_tower_similarity": round(similarity_value, 4),
+                "rule_score": round(float(score_info["final_rule_score"]), 4),
+                "state_score": score_info["state_score"],
+                "flavor_score": score_info["flavor_score"],
+                "scene_score": score_info["scene_score"],
+                "health_score": score_info["health_score"],
+                "visual_score": score_info["visual_score"],
+                "baseline_rank_score": round(float(baseline_rank_score), 4),
+                "mlp_rank_score": round(float(mlp_rank_score), 4),
+                "final_score": round(float(final_rank_score), 4),
+                "candidate_source": "主候选",
+                "reason": reason,
+                "matched_tags": split_tags(basis),
+                "tags": recipe_meta.get("tags", [])[:8],
+                "ingredients": {
+                    "base": composition_tokens[0] if composition_tokens else "",
+                    "flavor": composition_tokens[1] if len(composition_tokens) > 1 else "",
+                    "sweetness": clean_text(recipe_row.get("甜度建议", "")),
+                    "texture": clean_text(recipe_row.get("用量等级", "")),
+                    "decoration": clean_text(recipe_row.get("成分角色", "")),
+                },
+                "steps": [
+                    "选择基础茶/果底",
+                    "加入风味成分",
+                    "调整甜度与冷热",
+                    "生成专属杯身图案",
+                ],
+                "visual_mapping": visual_mapping,
+                "filter_reason": filter_reason,
+            }
+        )
+
+    candidates = sorted(candidates, key=lambda item: item.get("final_score", 0.0), reverse=True)
+    top_candidates = candidates[: max(1, top_k)]
+    for idx, item in enumerate(top_candidates, start=1):
+        item["rank"] = idx
+        item["recommendation_id"] = f"API_REC{idx:03d}"
+
+    return top_candidates
+
+
 def main() -> None:
     seed_everything(RANDOM_SEED)
     try:
@@ -1411,6 +1567,7 @@ def main() -> None:
         if not training_df.empty and "recipe_tags" in training_df.columns:
             vocab_sources.extend(training_df["recipe_tags"].map(split_tags).tolist())
         vocab, token_to_idx = build_vocab(vocab_sources)
+        write_vocab_json(vocab, token_to_idx)
 
         model, training_summary = train_twin_tower(training_df, vocab, token_to_idx, user_tag_cache, recipe_metadata)
         ranker_df, ranker_data_summary = build_ranker_training_data(
